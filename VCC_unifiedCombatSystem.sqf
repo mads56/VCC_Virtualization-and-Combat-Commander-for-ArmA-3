@@ -167,21 +167,26 @@ VCC_fnc_getAirLimits = {
     999
 };
 
-VCC_fnc_registerGroup = {
+VCC_fnc_registerGroup = { 
     params ["_grp"];
     if (isNull _grp) exitWith {};
 
-    // Push to the tracked list immediately
-    VCC_TrackedGroups pushBack _grp;
+    VCC_TrackedGroups pushBackUnique _grp;
 
-    // Initialize variables if they don't exist
-    if (isNil {_grp getVariable "VCC_Order"}) then { _grp setVariable ["VCC_Order", "IDLE", true]; };
-    if (isNil {_grp getVariable "VCC_IsCached"}) then { _grp setVariable ["VCC_IsCached", false, true]; };
-    if (isNil {_grp getVariable "VCC_LOD_State"}) then { _grp setVariable ["VCC_LOD_State", "FULL", true]; };
+    // --- THE FIX: DEFAULT TO DISMISSED ---
+    // If they are brand new, we assume they are "Off-Duty" in garrison/spawn
+    if (isNil {_grp getVariable "VCC_isDismissed"}) then { 
+        _grp setVariable ["VCC_isDismissed", false, true]; 
+    };
     
-    // Set a flag to identify this group as managed by VCC
+    // Ensure they have the basic VCC state variables
+    if (isNil {_grp getVariable "VCC_Order"}) then { _grp setVariable ["VCC_Order", "IDLE", true]; };
+    if (isNil {_grp getVariable "VCC_LOD_State"}) then { _grp setVariable ["VCC_LOD_State", "NONE", true]; };
+    
     _grp setVariable ["VCC_Managed", true];
+    _grp setVariable ["VCC_LastOrderTime", time, true];
 };
+
 
 VCC_fnc_clearWaypoints = {
     params ["_grp"];
@@ -291,19 +296,19 @@ VCC_fnc_setSimulation = {
     params ["_grp", "_mode"];
     if (isNull _grp) exitWith {};
     
-    // Safety: Players and their groups never cache
-    if ({isPlayer _x} count (units _grp) > 0) then { _mode = "FULL"; };
-    
     private _leader = leader _grp;
     private _currentState = _grp getVariable ["VCC_LOD_State", "NONE"];
     
-    // Combat override: If they are fighting, they MUST be simulated
+    // Safety check for players
+    if ({isPlayer _x} count (units _grp) > 0) then { _mode = "FULL"; };
+    
+    // COMBAT OVERRIDE
     if (behaviour _leader == "COMBAT" || !isNull (getAttackTarget _leader)) then { 
         _mode = "FULL"; 
     };
 
-    // EXIT if already in state, UNLESS it's FULL (to ensure no units stayed hidden)
-    if (_mode == _currentState && _mode != "FULL") exitWith {};
+    // EXIT if state hasn't changed to prevent reset loops
+    if (_mode == _currentState) exitWith {};
 
     private _units = units _grp select {alive _x};
     private _veh = vehicle _leader;
@@ -320,9 +325,15 @@ VCC_fnc_setSimulation = {
                 _x enableSimulationGlobal true;
                 _x enableAI "ALL"; 
                 _x stop false;
-                // If they were stuck in the ground/air during virtual move, reset them
-                if (vehicle _x == _x) then { _x setPosATL (getPosATL _x); };
+                
+                if (vehicle _x == _x) then { 
+                    _x setVehiclePosition [_leader, [], 10, "CAN_COLLIDE"]; 
+                } else {
+                    _x moveInAny (vehicle _x);
+                };
             } forEach _units;
+
+            // Flag as NOT cached so Virtual Move ignores this group
             _grp setVariable ["VCC_IsCached", false, true];
         };
 
@@ -332,37 +343,42 @@ VCC_fnc_setSimulation = {
                 _veh enableSimulationGlobal true; 
             };
             {
+                _x enableSimulationGlobal true; 
                 if (_x == _leader || isPlayer _x) then {
                     _x hideObjectGlobal false;
-                    _x enableSimulationGlobal true;
                     _x enableAI "ALL"; 
+                    _x stop false; // Ensure leader can move naturally
                 } else {
                     _x hideObjectGlobal true;
-                    _x enableSimulationGlobal false;
                     _x disableAI "ALL"; 
                 };
             } forEach _units;
+
+            // CRITICAL: Disable virtual movement here so leader moves via AI
             _grp setVariable ["VCC_IsCached", false, true];
         };
 
         case "NONE": {
             if (!isNull _veh && {_veh != _leader}) then { 
                 _veh hideObjectGlobal true; 
-                _veh enableSimulationGlobal false; 
+                _veh enableSimulationGlobal false; // Disable sim entirely in NONE
             };
             {
                 if (!isPlayer _x) then {
                     _x hideObjectGlobal true;
-                    _x enableSimulationGlobal false;
                     _x disableAI "ALL"; 
+                    _x stop true;
+                    if (vehicle _x != _x) then { _x assignAsCargo (vehicle _x); };
                 };           
             } forEach _units;
+
+            // Flag as cached so Virtual Move takes control
             _grp setVariable ["VCC_IsCached", true, true];
         };
     };
+
     _grp setVariable ["VCC_LOD_State", _mode, true];
 };
-
 
 VCC_fnc_triggerTracerModule = {
     params ["_pos", "_side"];
@@ -428,60 +444,121 @@ VCC_fnc_applyCasualties = {
     private _baseDamage = switch (_intensity) do { case 1: {0.05}; case 2: {0.15}; case 3: {0.4}; default {0}; };
     { _x setDamage ((damage _x) + (_baseDamage * (0.5 + random 1))); } forEach _units;
 };
-
 VCC_fnc_virtualMove = {
     params ["_grp"];
-    if (_grp getVariable ["VCC_Order", ""] == "GARRISON") exitWith {};
-    if !(_grp getVariable ["VCC_IsCached", false]) exitWith {}; 
-    
-    private _leader = leader _grp;
-    private _wpPos = waypointPosition [_grp, currentWaypoint _grp];
-    
-    if (_wpPos isEqualTo [0,0,0] || {_leader distance _wpPos < 25}) exitWith {
-        if (_grp getVariable ["VCC_Order", ""] == "PUSH") then {
-            _grp setVariable ["VCC_Order", "IDLE", true];
-        };
-    }; 
-    
-    private _speed = if (vehicle _leader != _leader) then { VCC_SPEED_VEHICLE } else { VCC_SPEED_FOOT };
-    private _distPerCycle = ((_speed * 1000) / 3600) * VCC_CHECK_INTERVAL;
-    
-    private _currentPos = getPosASL _leader; // Switch to ASL for consistency
-    private _dir = _currentPos getDir _wpPos;
-    private _newPos = _currentPos getPos [_distPerCycle, _dir];
-    
-    // Water Handling: Stay on surface
-    if (surfaceIsWater _newPos) then {
-        _newPos set [2, 0]; // Force to sea level
-    } else {
-        _newPos set [2, getTerrainHeightASL _newPos]; // Match land height
-    };
+    if (isNull _grp) exitWith {};
 
-    if (vehicle _leader != _leader) then { 
-        (vehicle _leader) setPosASL _newPos; 
-    } else { 
-        { _x setPosASL _newPos; } forEach (units _grp);
+    // --- ADJUSTED LOGIC ---
+    // If not in NONE state (i.e., LOD or FULL), the leader is visible/simulating.
+    // We must exit to let the native AI pathfinding handle movement.
+    if (_grp getVariable ["VCC_LOD_State", "NONE"] != "NONE") exitWith {};
+
+    private _leader = leader _grp;
+    if (!alive _leader || behaviour _leader == "COMBAT") exitWith {}; 
+
+    private _wpPos = waypointPosition [_grp, currentWaypoint _grp];
+    // Safety check: Exit if no waypoint or already at destination
+    if (_wpPos isEqualTo [0,0,0] || (_leader distance _wpPos < 50)) exitWith {};
+
+    private _veh = vehicle _leader;
+    private _isMech = (_veh != _leader);
+    private _speed = if (_isMech) then { VCC_SPEED_VEHICLE } else { VCC_SPEED_FOOT };
+    private _distPerCycle = ((_speed * 1000) / 3600) * VCC_CHECK_INTERVAL;
+    private _dir = _leader getDir _wpPos;
+
+    if (_isMech) then {
+        // Move vehicle
+        private _newPos = (getPosASL _veh) getPos [_distPerCycle, _dir];
+        _veh setPosASL _newPos;
+        _veh setVectorDirAndUp [[sin _dir, cos _dir, 0], [0, 0, 1]];
+    } else {
+        // Move leader
+        private _newPos = (getPosASL _leader) getPos [_distPerCycle, _dir];
+        _leader setPosASL _newPos;
+        
+        // Move the squad (only if on foot)
+        {
+            if (_x != _leader && {vehicle _x == _x}) then {
+                _x setPosASL (_newPos vectorAdd [random 5 - 2.5, random 5 - 2.5, 0]);
+            };
+        } forEach (units _grp);
     };
 };
 
 // --- 4. TACTICAL BEHAVIORS ---
 
+VCC_fnc_ungarrisonGroup = {
+    params ["_grp"];
+    {
+        _x enableAI "PATH";
+        _x setUnitPos "AUTO";
+        _x doFollow (leader _grp);
+    } forEach (units _grp);
+    _grp setVariable ["VCC_isGarrisoned", false, true];
+    _grp setVariable ["VCC_Order", "IDLE", true]; // Now they are ready for new tasks
+    
+    // Optional: Log it for debugging
+    // systemChat format ["Group %1 is exiting garrison!", _grp];
+};
+
 VCC_fnc_garrisonGroup = {
     params ["_grp", "_pos"];
+
+    // 1. Exit if already doing this or in combat
+    if (_grp getVariable ["VCC_isGarrisoned", false]) exitWith {};
+    if (behaviour (leader _grp) == "COMBAT") exitWith {};
+
+    // 2. IMMEDIATELY LOCK the state so the main loop doesn't re-run this
     _grp setVariable ["VCC_Order", "GARRISON", true];
+
+    if (_grp getVariable ["VCC_isDismissed", false]) then { 
+        [_grp] spawn VCC_fnc_unitArmUp; 
+    };
+
     private _bldgs = nearestObjects [_pos, ["House", "Building"], 150];
     private _targetBldg = objNull;
-    { if (count (_x buildingPos -1) >= count (units _grp) && !(_x getVariable ["VCC_Occupied", false])) exitWith { _targetBldg = _x; }; } forEach _bldgs;
+
+    { 
+        if (count (_x buildingPos -1) >= count (units _grp) && !(_x getVariable ["VCC_Occupied", false])) exitWith { 
+            _targetBldg = _x; 
+        }; 
+    } forEach _bldgs;
+
     if (!isNull _targetBldg) then {
         _targetBldg setVariable ["VCC_Occupied", true, true];
+        _grp setVariable ["VCC_isGarrisoned", true, true];
+
         private _positions = _targetBldg buildingPos -1;
         {
             if (count _positions > 0) then {
                 private _p = _positions deleteAt (floor random (count _positions));
-                _x setPosATL _p; _x setUnitPos "UP"; _x disableAI "PATH";
+                _x setPosATL _p; 
+                _x setUnitPos "UP"; 
+                _x disableAI "PATH";
             };
         } forEach (units _grp);
-    } else { [_grp, _pos] spawn VCC_fnc_patrolGroup; };
+
+        // --- WATCHDOG ---
+        [_grp, _targetBldg] spawn {
+            params ["_grp", "_bldg"];
+            waitUntil {
+                sleep 5;
+                private _isAlive = ({alive _x} count (units _grp)) > 0;
+                if (!_isAlive) exitWith { true }; 
+
+                private _underAttack = ({damage _x > 0.1} count (units _grp)) > 0;
+                private _enemySide = (leader _grp) call BIS_fnc_enemySides;
+                private _enemyClose = count ((leader _grp) nearEntities [["Man", "Car", "Tank"], 60] select {side _x in _enemySide}) > 0;
+
+                _underAttack || _enemyClose || !(_grp getVariable ["VCC_isGarrisoned", false])
+            };
+
+            _bldg setVariable ["VCC_Occupied", false, true];
+            if (({alive _x} count (units _grp)) > 0) then { [_grp] call VCC_fnc_ungarrisonGroup; };
+        };
+    } else { 
+        [_grp, _pos] spawn VCC_fnc_patrolGroup; 
+    };
 };
 
 VCC_fnc_patrolGroup = {
@@ -497,43 +574,38 @@ VCC_fnc_patrolGroup = {
 
 VCC_fnc_patrolObjective = {
     params ["_grp", "_targetObj", ["_radius", 300]];
-    
-    private _pos = getPos _targetObj;
+    if (isNull _grp) exitWith {};
+
+    // Handle both Object and Position array inputs
+    private _pos = if (typeName _targetObj == "OBJECT") then {getPos _targetObj} else {_targetObj};
     private _side = side _grp;
     [_grp] call VCC_fnc_clearWaypoints;
     
     _grp setVariable ["VCC_Order", "PATROL", true];
 
     // --- COIN / INSURGENT LOGIC ---
-    // Insurgents don't stay on the flag. They circle the perimeter to ambush.
     if (_side == VCC_INSURGENT_SIDE) exitWith {
         for "_i" from 0 to 3 do {
-            // Stay between 150m and the max radius (Harassment Zone)
             private _dist = 150 + (random (_radius - 150));
             private _wpPos = [_pos, _dist, random 360] call BIS_fnc_relPos;
-            
             private _wp = _grp addWaypoint [_wpPos, 0];
             _wp setWaypointType "MOVE";
-            _wp setWaypointBehaviour "STEALTH"; // Harder to spot
-            _wp setWaypointSpeed "LIMITED";    // Quiet movement
-            _wp setWaypointTimeout [10, 30, 60]; // Stay a while
+            _wp setWaypointBehaviour "STEALTH";
+            _wp setWaypointSpeed "LIMITED";
+            _wp setWaypointTimeout [10, 30, 60];
         };
         _grp addWaypoint [_pos, 0] setWaypointType "CYCLE";
     };
 
     // --- CONVENTIONAL LOGIC ---
-    // Conventional forces patrol *inside* the objective to maintain control.
     for "_i" from 0 to 2 do {
-        // Tight patrol radius (0m to 100m) around the actual flag/building
         private _wpPos = [_pos, random 100, random 360] call BIS_fnc_relPos;
-        
         private _wp = _grp addWaypoint [_wpPos, 0];
         _wp setWaypointType "MOVE";
         _wp setWaypointBehaviour "SAFE";
         _wp setWaypointSpeed "LIMITED";
     };
     
-    // Final waypoint returns to center
     private _cycle = _grp addWaypoint [_pos, 0];
     _cycle setWaypointType "CYCLE";
 };
@@ -544,9 +616,12 @@ VCC_fnc_commanderUpdate = {
     private _sideColor = switch (_side) do { case west: {VCC_COLOR_WEST}; case east: {VCC_COLOR_EAST}; case resistance: {VCC_COLOR_RES}; };
     
     private _availableGroups = _potentialGroups select { 
-        (!isNull _x) && {side _x == _side} && 
-        {!(_x getVariable ["VCC_Ignore", false])} && 
-        {(_x getVariable ["VCC_Order", "IDLE"]) in ["IDLE", "PATROL"]}
+        (!isNull _x) && 
+        {side _x == _side} && 
+        // Allow the Commander to take over if the group is IDLE OR just doing a generic A-Life patrol
+        {(_x getVariable ["VCC_Order", "IDLE"]) in ["IDLE", "ROUTINE"]} &&
+        // BUT do not interrupt them if they are literally sleeping/off-duty
+        {!(_x getVariable ["VCC_isDismissed", false])}
     };
     
     if (count _availableGroups == 0) exitWith {};
@@ -554,7 +629,7 @@ VCC_fnc_commanderUpdate = {
     // --- 1. DEFENSIVE ASSESSMENT (FOB PROTECTION) ---
     // Identify my FOBs that have enemies within 500m
     private _myFOBs = VCC_Objective_Locs select { 
-        (_x getVariable ["VCC_IsFOB", false]) && 
+        (true) &&
         {(_x getVariable ["VCC_FOBSide", sideUnknown]) == _side} 
     };
 
@@ -665,72 +740,90 @@ VCC_Objective_Locs = [];
     };
 } forEach allMapMarkers;
 
+// --- VCC UNIFIED STRATEGIC & A-LIFE MAIN LOOP ---
 [] spawn {
     sleep 2;
     private _lastObjCheck = 0;
 
     while {true} do {
-        if (!isNil "VCC_TERMINATE_OLD_LOOP" && {VCC_TERMINATE_OLD_LOOP}) exitWith {};
+        if (!isNil "VCC_TERMINATE_OLD_LOOP" && {VCC_TERMINATE_OLD_LOOP}) exitWith {
+            diag_log "VCC: Unified Combat System Loop Terminated.";
+        };
         
         private _players = allPlayers select {alive _x};
         if (count _players == 0) then { sleep 5; continue; };
 
-        // --- 1. OPTIMIZED CLEANUP & REGISTRATION ---
-        VCC_TrackedGroups = VCC_TrackedGroups select { !isNull _x && {{alive _x} count units _x > 0} };
+        VCC_TrackedGroups = VCC_TrackedGroups select { !isNull _x && {count units _x > 0} };
 
-        // Find all local AI groups not already tracked
-        private _allActive = allGroups select {
-            local _x && 
-            {alive leader _x} && 
+        private _allActive = allGroups select { 
+            alive leader _x && 
             {!isPlayer leader _x} && 
-            {!(_x getVariable ["VCC_Ignore", false])}
+            {!(_x getVariable ["VCC_Ignore", false])} 
         };
 
         { [_x] call VCC_fnc_registerGroup; } forEach (_allActive - VCC_TrackedGroups);
 
-        // --- 2. THE SIMULATION LOOP (UNCACHING FIX) ---
+        // --- 2. THE SIMULATION & INTEGRATION LOOP ---
         {
             private _grp = _x;
             private _leader = leader _grp;
             
-            if (!isNull _leader) then {
-                // Calculate distance to nearest player
-                private _distToPlayer = 99999;
-                {
-                    private _d = _x distance _leader;
-                    if (_d < _distToPlayer) then { _distToPlayer = _d; };
-                } forEach _players;
+            if (!isNull _leader && {alive _leader}) then {
+                // FIX: Use IF instead of CONTINUE for forEach compatibility
+                if !(_grp getVariable ["VCC_isGarrisoned", false]) then {
+                    
+                    private _distToPlayer = 9999;
+                    {
+                        private _d = _x distance _leader;
+                        if (_d < _distToPlayer) then { _distToPlayer = _d; };
+                    } forEach (allPlayers select {alive _x});
 
-                // Determine Target State based on a strict hierarchy
-                private _targetState = "NONE";
+                    private _currentOrder = _grp getVariable ["VCC_Order", "IDLE"];
+                    private _isDismissed = _grp getVariable ["VCC_isDismissed", false];
 
-                if (_distToPlayer < VCC_CACHE_DISTANCE) then {
-                    _targetState = "LOD"; // Units are hidden, but leader is visible
-                };
+                    // SIMULATION STATE
+                    private _targetState = "NONE";
+                    if (_distToPlayer < VCC_CACHE_DISTANCE) then { _targetState = "LOD"; };
+                    if (_distToPlayer < VCC_FORCED_SIM_DISTANCE || behaviour _leader == "COMBAT") then { _targetState = "FULL"; };
 
-                // CRITICAL: Ensure units uncache fully if close OR if they are in combat
-                // This prevents the "frozen enemies" bug when you stumble upon a firefight
-                if (_distToPlayer < VCC_FORCED_SIM_DISTANCE || behaviour _leader == "COMBAT") then {
-                    _targetState = "FULL";
-                };
+                    [_grp, _targetState] call VCC_fnc_setSimulation;
 
-                // Apply the simulation state
-                [_grp, _targetState] call VCC_fnc_setSimulation;
-                
-                // --- 3. VIRTUAL LOGIC ---
-                // Only run virtual movement/combat if the group is actually in the NONE state
-                if (_grp getVariable ["VCC_IsCached", false]) then { 
-                    [_grp] call VCC_fnc_virtualMove; 
-                    [_grp] call VCC_fnc_handleVirtualCombat;
+                    // VIRTUAL MOVEMENT
+                    if (_targetState != "FULL") then {
+                        [_grp] call VCC_fnc_virtualMove;
+                        if (!_isDismissed) then { [_grp] call VCC_fnc_handleVirtualCombat; };
+                    };
+
+                    // A-LIFE TRIGGER (Only if truly IDLE and not in combat)
+                    if (!_isDismissed && {_currentOrder == "IDLE"} && {behaviour _leader != "COMBAT"}) then {
+                        if (time - (_grp getVariable ["VCC_LastOrderTime", 0]) > 60) then {
+                            [_grp] spawn VCC_fnc_getDailyRoutine;
+                        };
+                    };
+                } else {
+                    // If Garrisoned, ensure they stay simulated so they can shoot out of windows
+                    [_grp, "FULL"] call VCC_fnc_setSimulation;
                 };
             };
         } forEach VCC_TrackedGroups;
 
-        // --- 4. STRATEGIC LOGIC (Runs every 20s) ---
+        // --- 5. STRATEGIC COMMANDER LOGIC ---
         if (time > _lastObjCheck) then {
             _lastObjCheck = time + 20;
             [] call VCC_fnc_updateSectors;
-            { [ _x, VCC_TrackedGroups ] call VCC_fnc_commanderUpdate; } forEach [west, east, resistance];
+            
+            // Run High Command only for groups NOT garrisoned
+            private _activeGroups = VCC_TrackedGroups select { !(_x getVariable ["VCC_isGarrisoned", false]) };
+            
+            { 
+                [ _x, _activeGroups ] call VCC_fnc_commanderUpdate; 
+            } forEach [west, east, resistance];
+
+            { 
+                if ((_x getVariable ["VCC_Order", "IDLE"]) != "IDLE") then {
+                    _x setVariable ["VCC_LastOrderTime", time]; 
+                };
+            } forEach VCC_TrackedGroups;
         }; 
 
         sleep VCC_CHECK_INTERVAL;

@@ -276,12 +276,17 @@ VCC_fnc_setupHideoutLogic = {
     _building setVariable ["VCC_isHideout", true, true];
     _cache setVariable ["VCC_myBuilding", _building, true];
 
+    // --- NEW FLAG POSITIONING LOGIC ---
     private _bBox = boundingBoxReal _building;
-    private _height = ((_bBox select 1) select 2) - ((_bBox select 0) select 2);
-    private _flagPos = getPosATL _building;
-    _flagPos set [2, (_flagPos select 2) + (_height * 0.8)]; 
+    private _zMax = (_bBox select 1) select 2; 
+    // This translates the very top-center of the model into map coordinates
+    private _flagPos = _building modelToWorld [0, 0, _zMax - 0.5]; 
+    
     private _flag = createVehicle [VCC_HIDEOUT_FLAG, _flagPos, [], 0, "CAN_COLLIDE"];
+    _flag setPosWorld (getPosWorld _flag); // Snap it exactly to the calculated height
+    _flag enableSimulationGlobal true;    // Stop it from floating away or falling
     _building setVariable ["VCC_hideoutFlag", _flag, true];
+    // ----------------------------------
 
     private _grp = createGroup [VCC_INSURGENT_SIDE, true];
     _grp setVariable ["VCC_Order", "GARRISON", true];

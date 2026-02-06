@@ -19,71 +19,136 @@ VCC_fnc_debugMarker = {
     if (!VCC_DEBUG_ALIFE) exitWith {};
     
     private _mkrName = format ["mkr_%1", _grp];
-    // Use createMarker (Global) instead of createMarkerLocal
+    
     if (getMarkerColor _mkrName == "") then {
         private _m = createMarker [_mkrName, getPosATL (leader _grp)];
-        _m setMarkerType "mil_triangle";
-        _m setMarkerSize [0.5, 0.5];
+        _m setMarkerSize [0.6, 0.6];
     };
 
     [_grp, _mkrName] spawn {
         params ["_grp", "_mkr"];
-        while {VCC_DEBUG_ALIFE && !isNull _grp} do {
-            _mkr setMarkerPos (getPosATL (leader _grp));
-            _mkr setMarkerText format ["%1: %2", groupId _grp, _grp getVariable ["VCC_Order", "IDLE"]];
-            private _color = switch (side _grp) do {
-                case west: {"ColorBlue"};
-                case east: {"ColorRed"};
-                case resistance: {"ColorGreen"};
-                default {"ColorWhite"};
+        
+        while {VCC_DEBUG_ALIFE && !isNull _grp && {count (units _grp) > 0}} do {
+            private _leader = leader _grp;
+            private _order = _grp getVariable ["VCC_Order", "IDLE"];
+            private _sim   = _grp getVariable ["VCC_LOD_State", "NONE"];
+            private _isDim = if (_grp getVariable ["VCC_isDismissed", false]) then {"[OFF-DUTY]"} else {"[ON-DUTY]"};
+            
+            // 1. Dynamic Icon based on Order
+            private _type = "mil_triangle";
+            switch (_order) do {
+                case "PUSH":       { _type = "mil_arrow"; };
+                case "GARRISON":   { _type = "mil_box"; };
+                case "PATROL":     { _type = "mil_circle"; };
+                case "STALK":      { _type = "mil_ambush"; };
+                case "OFF_DUTY":   { _type = "mil_end"; };
             };
+            _mkr setMarkerType _type;
+
+            // 2. Multi-Line Text Data
+            // Format: [Group ID] Order (SimLevel) | Status
+            _mkr setMarkerText format ["%1: %2 (%3) %4", 
+                groupId _grp, 
+                _order, 
+                _sim, 
+                _isDim
+            ];
+
+            // 3. Dynamic Color based on Side
+            private _color = switch (side _grp) do {
+                case west:       {"ColorBlue"};
+                case east:       {"ColorRed"};
+                case resistance: {"ColorGreen"};
+                case civilian:   {"ColorWhite"};
+                default          {"ColorGrey"};
+            };
+            
+            // Fade the marker if they are Virtual (NONE) to differentiate from active AI
+            if (_sim == "NONE") then { _mkr setMarkerAlpha 0.5; } else { _mkr setMarkerAlpha 1; };
+            
             _mkr setMarkerColor _color;
-            sleep 4; // High sleep to prevent network lag
+            _mkr setMarkerPos (getPosATL _leader);
+
+            sleep 4; 
         };
         deleteMarker _mkr;
     };
 };
 
+// --- HELPER FUNCTION: Find Nearest Town/Location ---
+VCC_fnc_findNearestTown = {
+    params ["_grp"];
+    private _pos = getPosATL (leader _grp);
+    private _locs = nearestLocations [_pos, ["NameCityCapital", "NameCity", "NameVillage", "NameLocal"], 2500];
+    if (count _locs > 0) then { _locs select 0 } else { nil };
+};
+
 // --- 3. CORE ROUTINE LOGIC ---
 VCC_fnc_getDailyRoutine = {
     params ["_grp"];
-    
-    // Start Debug Marker
-    if (VCC_DEBUG_ALIFE) then { [_grp] call VCC_fnc_debugMarker; };
+    if (isNull _grp) exitWith {};
 
     private _leader = leader _grp;
-    if (isNull _leader) exitWith {}; // Safety check: No leader, no routine.
+    if (isNull _leader) exitWith {};
 
-    private _type = if (vehicle _leader != _leader) then {"VEHICLE"} else {"INFANTRY"};
+    // 1. DETERMINE LOCALITY: Are we near a Strategic Objective owned by us?
     private _side = side _grp;
+    private _sideColor = switch (_side) do { 
+        case west: {VCC_COLOR_WEST}; 
+        case east: {VCC_COLOR_EAST}; 
+        case resistance: {VCC_COLOR_RES}; 
+        default {"ColorWhite"}; 
+    };
+    
+    // Find friendly objectives within 400m
+    private _nearbyObjectives = VCC_Objective_Locs select {
+        (getPos _x distance _leader < 400) && 
+        { (getMarkerColor (_x getVariable ["VCC_MarkerName", ""])) == _sideColor }
+    };
+
+    private _atObjective = (count _nearbyObjectives > 0);
+    private _targetPos = if (_atObjective) then { getPos (_nearbyObjectives select 0) } else { [0,0,0] };
+    private _targetObj = if (_atObjective) then { _nearbyObjectives select 0 } else { objNull };
+
+    // 2. TIME & TASK CALCULATIONS
     private _hour = date select 3;
     private _isDowntime = (_hour >= VCC_ALIFE_DOWNTIME_START || _hour < VCC_ALIFE_DOWNTIME_END);
+    private _type = if (vehicle _leader != _leader) then {"VEHICLE"} else {"INFANTRY"};
 
     // --- 1. CONVENTIONAL FORCES (WEST & EAST) ---
     if (_side == west || _side == east) exitWith {
         if (_isDowntime) then {
-            private _isOnWatch = _grp getVariable ["VCC_onNightWatch", nil];
-            if (isNil "_isOnWatch") then {
-                _isOnWatch = (random 1 < VCC_ALIFE_WATCH_CHANCE);
-                _grp setVariable ["VCC_onNightWatch", _isOnWatch, true];
-            };
+            // Night Watch Logic
+            private _isOnWatch = _grp getVariable ["VCC_onNightWatch", (random 1 < VCC_ALIFE_WATCH_CHANCE)];
+            _grp setVariable ["VCC_onNightWatch", _isOnWatch, true];
 
             if (_isOnWatch) then {
-                if (VCC_DEBUG_ALIFE) then { _leader sideChat format ["DEBUG: %1 on Night Watch.", groupId _grp]; };
-                [_grp, "GARRISON"] call VCC_fnc_setRoutineOrder;
+                // Stay and Guard
+                private _taskPos = if (_atObjective) then { _targetPos } else { locationPosition ([_grp] call VCC_fnc_findNearestTown) };
+                [_grp, _taskPos] spawn VCC_fnc_garrisonGroup;
             } else {
-                if (VCC_DEBUG_ALIFE) then { _leader sideChat format ["DEBUG: %1 is Off-Duty.", groupId _grp]; };
-                [_grp] spawn VCC_fnc_unitDismiss;
+                // Go Off-Duty
+                if (_atObjective) then {
+                    [_grp, _targetPos] spawn VCC_fnc_unitDismiss;
+                } else {
+                    [_grp] spawn VCC_fnc_unitDismiss;
+                };
             };
         } else {
+            // DAYTIME
             _grp setVariable ["VCC_onNightWatch", nil, true];
+            
             if (_grp getVariable ["VCC_isDismissed", false]) then {
-                if (VCC_DEBUG_ALIFE) then { _leader sideChat format ["DEBUG: %1 arming for day shift.", groupId _grp]; };
                 [_grp] spawn VCC_fnc_unitArmUp;
             } else {
-                private _task = if (_type == "VEHICLE") then {"PATROL_ROAD"} else {"PATROL_AREA"};
-                if (VCC_DEBUG_ALIFE) then { _leader sideChat format ["DEBUG: %1 starting %2.", groupId _grp, _task]; };
-                [_grp, _task] call VCC_fnc_setRoutineOrder;
+                if (_atObjective) then {
+                    // Use objective-based patrolling
+                    [_grp, _targetObj, 150] spawn VCC_fnc_patrolObjective;
+                } else {
+                    // Standard A-Life: Find nearest town/road and patrol
+                    private _task = if (_type == "VEHICLE") then {"PATROL_ROAD"} else {"PATROL_AREA"};
+                    [_grp, _task] call VCC_fnc_setRoutineOrder;
+                };
             };
         };
     };
@@ -111,54 +176,72 @@ VCC_fnc_getDailyRoutine = {
     };
 };
 
+
+
+// --- Updated VCC_fnc_setRoutineOrder ---
 VCC_fnc_setRoutineOrder = {
     params ["_grp", "_task"];
+    if (isNull _grp) exitWith {};
+
+    // --- HARD GUARD ---
+    // If already garrisoned or currently executing the Garrison command, DO NOT interrupt.
+    if (_grp getVariable ["VCC_isGarrisoned", false] || (_grp getVariable ["VCC_Order", ""] == "GARRISON")) exitWith {};
+    
     private _leader = leader _grp;
-    if (isNull _leader) exitWith {};
-    private _pos = getPosATL _leader;
-    
-    // Safety: If they are in a high-priority combat state, don't overwrite it with A-Life
     private _currentOrder = _grp getVariable ["VCC_Order", "IDLE"];
-    if (_currentOrder in ["PUSH", "RETALIATION", "MISSION", "COMBAT"]) exitWith {};
+    private _priorityOrders = ["PUSH", "RETALIATION", "MISSION", "COMBAT", "DEFEND_FOB", "STALK", "GARRISON", "ROUTINE"];
     
-    // Set to ROUTINE so the Main Loop knows we are processing them
-    _grp setVariable ["VCC_Order", "ROUTINE", true];
-
-    switch (_task) do {
-        case "GARRISON": { 
-            [_grp, _pos] spawn VCC_fnc_garrisonGroup; 
-            // Garrison groups stay in ROUTINE until the objective is lost
-        };
-        
-        case "PATROL_AREA": { 
-            [_grp, _pos, 500] spawn {
-                params ["_g", "_p", "_r"];
-                [_g, _p, _r] call VCC_fnc_patrolGroup;
-                sleep 300; // Let them patrol for 5 mins
-                _g setVariable ["VCC_Order", "IDLE", true]; // Reset so Main Loop re-checks time
-            };
-        };
-
-        case "STALK": { 
-            [_grp] call VCC_fnc_insurgentTask_Stalk; 
-            // Stalking logic usually manages its own reset
-        };
-
-        case "PATROL_ROAD": {
-            private _roads = _pos nearRoads 1000;
-            private _target = if (count _roads > 0) then {getPosATL (selectRandom _roads)} else {_pos};
-            [_grp, _target, 1000] spawn {
-                params ["_g", "_t", "_r"];
-                [_g, _t, _r] call VCC_fnc_patrolGroup;
-                sleep 600; // Vehicles patrol longer
-                _g setVariable ["VCC_Order", "IDLE", true];
-            };
-        };
-        
-        default {
-            _grp setVariable ["VCC_Order", "IDLE", true];
+    if (_currentOrder in _priorityOrders) exitWith {
+        if (VCC_DEBUG_ALIFE) then { 
+            diag_log format ["VCC A-Life: Group %1 is busy (%2). Aborting routine change.", _grp, _currentOrder]; 
         };
     };
+    
+    // Set the state BEFORE spawning the sub-functions to lock the group
+    _grp setVariable ["VCC_Order", "ROUTINE", true];
+    _grp setVariable ["VCC_AlifeTask", _task, true]; 
+
+    switch (_task) do {
+        case "GARRISON": {
+            private _town = [_grp] call VCC_fnc_findNearestTown;
+            if (!isNil "_town") then {
+                [_grp, (locationPosition _town)] spawn VCC_fnc_garrisonGroup;
+            } else {
+                _grp setVariable ["VCC_Order", "IDLE", true];
+            };
+        };
+        case "PATROL_AREA": {
+            private _town = [_grp] call VCC_fnc_findNearestTown;
+            if (!isNil "_town") then {
+                [_grp, (locationPosition _town), 150] spawn VCC_fnc_patrolGroup;
+            } else {
+                _grp setVariable ["VCC_Order", "IDLE", true];
+            };
+        };
+        case "OFF_DUTY": { [_grp] spawn VCC_fnc_unitDismiss; };
+        case "SLEEP": { [_grp] spawn VCC_fnc_unitDismiss; };
+        default { _grp setVariable ["VCC_Order", "IDLE", true]; };
+    }; 
+};
+
+VCC_fnc_patrolGroup = {
+    params ["_grp", "_pos", ["_radius", 250]];
+    if (isNull _grp) exitWith {};
+
+    [_grp] call VCC_fnc_clearWaypoints;
+
+    for "_i" from 0 to 3 do {
+        private _wpPos = [_pos, 20, _radius, 3, 0, 20, 0] call BIS_fnc_findSafePos;
+        private _wp = _grp addWaypoint [_wpPos, 0];
+        _wp setWaypointType "MOVE";
+        _wp setWaypointBehaviour "SAFE";
+        _wp setWaypointSpeed "LIMITED";
+        _wp setWaypointFormation "STAG COLUMN";
+        _wp setWaypointTimeout [10, 30, 60]; 
+    };
+
+    private _cycle = _grp addWaypoint [_pos, 0];
+    _cycle setWaypointType "CYCLE";
 };
 
 // --- 4. OFF-DUTY & PARKING LOGIC ---
@@ -233,6 +316,9 @@ VCC_fnc_unitDismiss = {
     };
 };
 
+
+
+
 VCC_fnc_parkVehicle = {
     params ["_grp", "_zonePos"];
     private _veh = vehicle (leader _grp);
@@ -264,7 +350,6 @@ VCC_fnc_unitArmUp = {
     
     {
         private _unit = _x;
-        // Restore gear
         private _bp = _unit getVariable ["VCC_SavedBackpack", ""];
         private _pw = _unit getVariable ["VCC_SavedPrimary", ""];
         
@@ -273,12 +358,14 @@ VCC_fnc_unitArmUp = {
         if (primaryWeapon _unit != "" && {count primaryWeaponMagazine _unit == 0}) then {
             _unit addPrimaryWeaponItem ((getArray (configFile >> "CfgWeapons" >> _pw >> "magazines")) select 0);
         };
-        
         _unit setUnitPos "AUTO";
     } forEach (units _grp);
     
-    _grp setVariable ["VCC_isDismissed", false, true];
-    _grp setVariable ["VCC_Order", "IDLE", true]; // <--- THIS is what lets the Main Loop see them again
+    _grp setVariable ["VCC_isDismissed", false, true]; 
     
-    if (VCC_DEBUG_ALIFE) then { (leader _grp) sideChat "DEBUG: Unit armed up and returning to IDLE pool."; };
+    // FIX: Only return to IDLE if they were previously OFF_DUTY. 
+    // If they are GARRISONING, keep the GARRISON order active!
+    if ((_grp getVariable ["VCC_Order", ""]) == "OFF_DUTY") then {
+        _grp setVariable ["VCC_Order", "IDLE", true];
+    };
 };

@@ -317,7 +317,14 @@ VCC_fnc_deployFOB = {
 
     if (_type == "BARRACKS") then {
         for "_i" from 1 to 2 do {
-            private _g = [_pos, _side, VCC_INF_GROUP_TYPE] call BIS_fnc_spawnGroup;
+            // Force the side to EAST (OPFOR) regardless of the truck's side
+            private _g = [_pos, east, VCC_INF_GROUP_TYPE] call BIS_fnc_spawnGroup;
+            
+            // Wait a frame to ensure units exist, then force them into the side
+            {
+                [_x] joinSilent createGroup east;
+            } forEach (units _g);
+
             [_g, _pos, 150] call bis_fnc_taskPatrol;
             if (!isNil "VCC_fnc_registerGroup") then { [_g] call VCC_fnc_registerGroup; };
         };

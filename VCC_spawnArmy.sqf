@@ -1,20 +1,25 @@
 /*
-    added this stupid piece of shit to enable the FRAMES
+    VCC_spawnArmy.sqf - Full Integrated Version with Reinforcement Loop
+    Description: Spawns initial army into stasis and maintains unit counts over time.
 */
+waitUntil { !isNil "VCC_fnc_registerGroup" };
 
-/*
-    VCC_spawnArmy.sqf - Final Config-Matched Version
-*/
 if (!isServer) exitWith {};
 
-params [["_EAST_GROUP_COUNT", 5], ["_WEST_GROUP_COUNT", 4]];
+// --- Configurable Parameters ---
+params [
+    ["_EAST_GROUP_COUNT", 1], // Groups PER East marker
+    ["_WEST_GROUP_COUNT", 1], // Groups PER West marker
+    ["_REINFORCE_INTERVAL", 300] // Seconds between reinforcement checks (5 mins)
+];
 
-private _fnc_pulseSpawn = {
+// Initialize global tracker if not already present
+if (isNil "VCC_TrackedGroups") then { VCC_TrackedGroups = []; };
+
+VCC_fnc_pulseSpawn = {
     params ["_markerPrefix", "_side", "_weightedGroups", "_groupsPerMarker"];
     
     private _markers = allMapMarkers select {([_markerPrefix, _x] call BIS_fnc_inString)};
-    
-    // Explicitly matching CfgGroups side folders
     private _sideStr = switch (_side) do {
         case east: {"East"};
         case west: {"West"};
@@ -22,20 +27,17 @@ private _fnc_pulseSpawn = {
         default {"East"};
     };
 
-    // Setting Faction IDs based on your findings
-    private _faction = if (_side == east) then {"OPF_F"} else {"BLU_F"};
+    private _faction = if (_side == east) then {"OPF_F"} else {"Guerilla"};
     
     {
         private _markerPos = getMarkerPos _x;
         
         for "_i" from 1 to _groupsPerMarker do {
-            // Loose SafePos to ensure we don't get "Roadblock" failures
-            private _safePos = [_markerPos, 0, 100, 2, 0, 0.7, 0] call BIS_fnc_findSafePos;
-            if (count _safePos < 3) then { _safePos = _markerPos; };
+            // Find a safe spot so they don't spawn inside trees/rocks
+            private _spawnIterPos = [_markerPos, 0, 150, 5, 0, 0.7, 0] call BIS_fnc_findSafePos;
+            if (count _spawnIterPos < 3) then { _spawnIterPos = _markerPos; };
 
             private _groupCategory = selectRandomWeighted _weightedGroups; 
-            
-            // THE FIXED PATH
             private _cfgPath = configfile >> "CfgGroups" >> _sideStr >> _faction >> _groupCategory;
 
             if (isClass _cfgPath) then {
@@ -43,41 +45,81 @@ private _fnc_pulseSpawn = {
                 if (count _subClasses > 0) then {
                     private _groupToSpawn = selectRandom _subClasses;
                     
-                    // Spawn the group
-                    private _grp = [_safePos, _side, _groupToSpawn] call BIS_fnc_spawnGroup;
+                    // Actual Spawn
+                    private _grp = [_spawnIterPos, _side, _groupToSpawn] call BIS_fnc_spawnGroup;
                     
-                    // Post-spawn setup: Direction + Stasis
                     {
                         _x setDir (random 360);
+                        // Force position update to prevent 0,0,0 snapping
+                        _x setPosATL _spawnIterPos; 
+                        
+                        // Start them in the "NONE" (Cached) state immediately
                         _x enableSimulationGlobal false;
                         _x hideObjectGlobal true;
                         _x disableAI "ALL";
                     } forEach (units _grp);
 
-                    // Register with your VCC System
-                    if (isNil "VCC_TrackedGroups") then { VCC_TrackedGroups = []; };
-                    VCC_TrackedGroups pushBackUnique _grp;
-                    _grp setVariable ["VCC_LOD_State", "NONE", true];
-                    _grp setVariable ["VCC_IsCached", true, true];
+                    // Initialize VCC Variables
+                    // Inside VCC_fnc_pulseSpawn loop in VCC_spawnArmy.sqf
+                    [_grp] call VCC_fnc_registerGroup;
+                    [_grp] spawn VCC_fnc_getDailyRoutine; // Add this line to give them their first A-Life task
                     
-                    diag_log format ["[VCC] Spawned: %1 at %2", _groupToSpawn, _safePos];
-                } else {
-                    diag_log format ["[VCC] ERROR: No units found in class %1", _cfgPath];
+                    // Explicitly tell the system they are cached so the first loop doesn't freak out
+                    _grp setVariable ["VCC_IsCached", true, true];
+                    _grp setVariable ["VCC_LOD_State", "NONE", true];
+                    
+                    diag_log format ["[VCC] Spawned: %1 at %2", _groupToSpawn, _spawnIterPos];
                 };
-            } else {
-                diag_log format ["[VCC] ERROR: Path not found: %1", _cfgPath];
             };
-            sleep 0.1; 
+            sleep 0.2; // Slight delay to stagger CPU load
         };
     } forEach _markers;
 };
 
-// --- Execution ---
-private _eastWeights = ["Infantry", 0.7, "Motorized", 0.2, "Mechanized", 0.1];
+// --- Execution: Initial Surge ---
+private _eastWeights = ["Infantry", 0.2, "Motorized", 0.4, "Mechanized", 0.5];
 private _westWeights = ["Infantry", 0.8, "Motorized", 0.2];
 
-// East Pulse
-[ "East_Spawn_Units_", east, _eastWeights, _EAST_GROUP_COUNT ] spawn _fnc_pulseSpawn;
+// Initial Pulse
+["East_Spawn_Units_", east, _eastWeights, _EAST_GROUP_COUNT] spawn VCC_fnc_pulseSpawn;
+["West_Spawn_Units_", west, _westWeights, _WEST_GROUP_COUNT] spawn VCC_fnc_pulseSpawn;
 
-// West Pulse
-[ "West_Spawn_Units_", west, _westWeights, _WEST_GROUP_COUNT ] spawn _fnc_pulseSpawn;
+
+// --- Execution: Reinforcement Manager ---
+[_EAST_GROUP_COUNT, _WEST_GROUP_COUNT, _eastWeights, _westWeights, VCC_fnc_pulseSpawn, _REINFORCE_INTERVAL] spawn {
+    params ["_targetEastPerMarker", "_targetWestPerMarker", "_eWeights", "_wWeights", "_spawnFnc", "_delay"];
+    
+    // Calculate total desired groups based on number of markers
+    private _eastMarkerCount = count (allMapMarkers select {("East_Spawn_Units_" in _x)});
+    private _westMarkerCount = count (allMapMarkers select {("West_Spawn_Units_" in _x)});
+    
+    private _totalDesiredEast = _targetEastPerMarker * _eastMarkerCount;
+    private _totalDesiredWest = _targetWestPerMarker * _westMarkerCount;
+
+    while {true} do {
+        sleep _delay;
+
+        // 1. Cleanup tracker (Remove null or dead groups)
+        VCC_TrackedGroups = VCC_TrackedGroups select { !isNull _x && {count (units _x) > 0} };
+        
+        // 2. Count current alive groups
+        private _currentEast = { side _x == east } count VCC_TrackedGroups;
+        private _currentWest = { side _x == west } count VCC_TrackedGroups;
+
+        // 3. Reinforce East
+        if (_currentEast < _totalDesiredEast) then {
+            private _diff = _totalDesiredEast - _currentEast;
+            // Distribute reinforcements: we send "1" to the pulse function for every group missing
+            // This will spread them across the markers naturally
+            diag_log format ["[VCC] Reinforcement: East needs %1 more groups.", _diff];
+            ["East_Spawn_Units_", east, _eWeights, 1] spawn _spawnFnc; 
+        };
+
+        // 4. Reinforce West
+        if (_currentWest < _totalDesiredWest) then {
+            private _diff = _totalDesiredWest - _currentWest;
+            diag_log format ["[VCC] Reinforcement: West needs %1 more groups.", _diff];
+            ["West_Spawn_Units_", west, _wWeights, 1] spawn _spawnFnc;
+        };
+    };
+};
